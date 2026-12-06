@@ -1,0 +1,67 @@
+[package]
+name = "iphonectl"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Let an AI agent, or you in a browser, see and control an iOS 27+ iPhone over USB or Wi-Fi."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/sbekti/iphonectl"
+readme = "README.md"
+keywords = ["iphone", "ios", "mcp", "automation", "agent"]
+categories = ["command-line-utilities", "development-tools::testing"]
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+axum = { version = "0.8.9", features = ["ws"] }
+axum-server = { version = "0.9.2", features = ["tls-rustls-ring"] }
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive"] }
+dirs = "7.0.0"
+getrandom = "0.4.3"
+hmac = "0.13.0"
+idevice = { version = "0.1.68", default-features = false, features = [
+    "ring",
+    "usbmuxd",
+    "pair",
+    "amfi",
+    "core_device_proxy",
+    "tunnel_tcp_stack",
+    "rsd",
+    "xpc",
+    "core_device",
+    # idevice only builds its HID clients with this feature on, even when we never stream the screen.
+    "display_stream",
+    "cryptexd",
+    "tss",
+    "springboardservices",
+    "installation_proxy",
+] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+percent-encoding = "2.3.2"
+plist = "1.10.5"
+rcgen = { version = "0.14.11", default-features = false, features = ["crypto", "ring", "pem"] }
+rmcp = { version = "3.12.1", features = ["server", "macros", "transport-streamable-http-server"] }
+schemars = "1.2.3"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+time = "0.3.55"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "fs"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "ansi", "std", "registry"] }
+uuid = { version = "1.29.3", features = ["v4"] }
+
+[profile.release]
+# A panic leaves the phone connection in an unknown state. Stopping outright beats a server that looks
+# healthy but can no longer reach the phone.
+panic = "abort"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "warn"

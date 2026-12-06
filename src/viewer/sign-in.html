@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in</title>
+<link rel="stylesheet" href="/view/app.css">
+</head>
+<body class="sign-in">
+<main class="card">
+  <h1>Sign in to watch your iPhone</h1>
+  <p class="quiet">On the Mac, run <code>iphonectl view</code> for a one-time sign-in link, or paste the access
+    token that <code>iphonectl token</code> prints.</p>
+  <p id="wrong-token" class="problem" role="alert">That token didn't match. Check it and try again.</p>
+  <p id="expired-link" class="problem" role="alert">That link has expired or was already used. Run
+    <code>iphonectl view</code> for a new one, or paste the token.</p>
+  <form method="post" action="/view/sign-in">
+    <label for="token">Access token</label>
+    <input id="token" name="token" type="password" autocomplete="off" spellcheck="false" required autofocus>
+    <button type="submit" class="primary">Sign in</button>
+  </form>
+  <p class="quiet small">You stay signed in until you close the browser, for up to 12 hours.</p>
+</main>
+</body>
+</html>
