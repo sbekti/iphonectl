@@ -1,0 +1,115 @@
+name: release
+
+# Runs when a version tag is pushed, after the build was checked on the Mac and the phone:
+#   git tag vX.Y.Z && git push origin vX.Y.Z
+# The tag must match the version in Cargo.toml.
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+concurrency: release
+
+jobs:
+  release:
+    # GitHub's macOS runners are Apple silicon, the only kind of Mac this release builds for.
+    runs-on: macos-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check the version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          crate=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "$version" != "$crate" ]; then
+            echo "::error::The tag says $version, but Cargo.toml says $crate"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "ARCHIVE=iphonectl_darwin_arm64.tar.gz" >> "$GITHUB_ENV"
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --locked --release
+
+      - name: Check the binary
+        run: |
+          [[ $(file target/release/iphonectl) == *"executable arm64"* ]]
+          [ "$(target/release/iphonectl --version)" = "iphonectl $VERSION" ]
+
+      # The binary and the licenses that cover it, with nothing else, so `binary "iphonectl"` finds it.
+      - name: Package
+        run: |
+          staging="$RUNNER_TEMP/package"
+          mkdir "$staging"
+          cp target/release/iphonectl LICENSE-MIT LICENSE-APACHE "$staging/"
+          tar -czf "$ARCHIVE" -C "$staging" iphonectl LICENSE-MIT LICENSE-APACHE
+          shasum -a 256 "$ARCHIVE" > checksums.txt
+
+      # Created before the cask, whose download URL points here. A failed run can be run again: an existing
+      # release only gets its files replaced.
+      - name: Publish the release
+        run: |
+          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --verify-tag --title "iphonectl $VERSION" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" --clobber "$ARCHIVE" checksums.txt
+
+      - name: Create publisher token
+        id: publisher-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.HOMEBREW_PUBLISHER_CLIENT_ID }}
+          private-key: ${{ secrets.HOMEBREW_PUBLISHER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: homebrew-tap
+          permission-contents: write
+
+      - name: Update the cask
+        env:
+          GH_TOKEN: ${{ steps.publisher-token.outputs.token }}
+        run: |
+          sha=$(cut -d ' ' -f 1 checksums.txt)
+          cat > iphonectl.rb <<EOF
+          cask "iphonectl" do
+            version "$VERSION"
+            sha256 "$sha"
+
+            url "https://github.com/sbekti/iphonectl/releases/download/v$VERSION/$ARCHIVE"
+            name "iphonectl"
+            desc "Let an AI agent, or you in a browser, see and control an iPhone"
+            homepage "https://github.com/sbekti/iphonectl"
+
+            depends_on arch: :arm64
+
+            binary "iphonectl"
+
+            # The binary isn't signed with a Developer ID, so Gatekeeper refuses it while quarantined.
+            iphonectl = "#{staged_path}/iphonectl"
+            postflight_steps do
+              run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", iphonectl]
+            end
+          end
+          EOF
+          path=Casks/iphonectl.rb
+          current=$(gh api "repos/sbekti/homebrew-tap/contents/$path" --jq .sha 2> /dev/null || true)
+          gh api -X PUT "repos/sbekti/homebrew-tap/contents/$path" -f message="iphonectl $VERSION" \
+            -f content="$(base64 < iphonectl.rb | tr -d '\n')" ${current:+-f sha="$current"} > /dev/null

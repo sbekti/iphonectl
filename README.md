@@ -22,24 +22,31 @@ It needs iOS 27 or later, and macOS on the computer the phone connects to.
 
 ## Getting started
 
-You need a Mac with the Xcode Command Line Tools (`xcode-select --install`), and an iPhone on iOS 27 or later
-connected with a data cable.
+You need a Mac and an iPhone on iOS 27 or later, connected with a data cable.
 
-1. Install Rust if you don't have it. The minimal profile keeps everything in `~/.rustup` and `~/.cargo`:
+1. Install `iphonectl`. On a Mac with Apple silicon, download the latest release into `~/.local/bin`:
+
+   ```sh
+   mkdir -p ~/.local/bin
+   curl -fsSL https://github.com/sbekti/iphonectl/releases/latest/download/iphonectl_darwin_arm64.tar.gz \
+     | tar -xz -C ~/.local/bin iphonectl
+   ```
+
+   Add `~/.local/bin` to your `PATH` if it isn't there yet. The binary isn't signed with an Apple Developer
+   ID. A file downloaded with `curl` isn't quarantined, so macOS runs it, but one downloaded with a browser is
+   refused until you run `xattr -d com.apple.quarantine iphonectl` on it.
+
+   To build it yourself instead, you need the Xcode Command Line Tools (`xcode-select --install`) and Rust.
+   This installs it into `~/.cargo/bin`:
 
    ```sh
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-   ```
-
-2. Build and install `iphonectl` into `~/.cargo/bin`:
-
-   ```sh
    git clone https://github.com/sbekti/iphonectl
    cd iphonectl
    cargo install --path .
    ```
 
-3. Get the phone ready. Plug it in, unlock it, and run:
+2. Get the phone ready. Plug it in, unlock it, and run:
 
    ```sh
    iphonectl setup
@@ -50,7 +57,7 @@ connected with a data cable.
    **Settings > Privacy & Security > Developer Mode**. Turn it on, let the phone restart, and run `setup`
    again. After that, the server mounts the image by itself whenever it needs to, for example after a restart.
 
-4. Start the server:
+3. Start the server:
 
    ```sh
    iphonectl serve
@@ -59,7 +66,7 @@ connected with a data cable.
    It runs in the foreground and logs to the terminal; Ctrl-C stops it. To keep it running after you log out
    of an SSH session, start it in `tmux` or `screen`. Add `--log-level debug` for more detail.
 
-5. Watch the phone: run `iphonectl view` and open the link it prints. See [Watching the screen](#watching-the-screen).
+4. Watch the phone: run `iphonectl view` and open the link it prints. See [Watching the screen](#watching-the-screen).
 
 ## Connecting an agent
 
@@ -77,10 +84,11 @@ Any agent that speaks MCP over streamable HTTP can use the phone. It needs the s
    files:
 
    ```sh
-   export IPHONECTL_TOKEN="$(ssh you@your-mac '~/.cargo/bin/iphonectl token')"
+   export IPHONECTL_TOKEN="$(ssh you@your-mac '~/.local/bin/iphonectl token')"
    ```
 
-   On the Mac itself, that's `export IPHONECTL_TOKEN="$(iphonectl token)"`.
+   Use `~/.cargo/bin/iphonectl` if you built it yourself. On the Mac itself, that's
+   `export IPHONECTL_TOKEN="$(iphonectl token)"`.
 
 3. **Register the server with your agent.** Here's how for a few common ones. Then start a new session and
    check that the `iphone` tools are listed.
@@ -384,6 +392,21 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+### Releasing
+
+Set `version` in `Cargo.toml`, check the build on the Mac and the phone, then push a matching tag:
+
+```sh
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+The [release workflow](.github/workflows/release.yml) runs these checks again on GitHub's Apple silicon
+runner. It then publishes `iphonectl_darwin_arm64.tar.gz` and its `checksums.txt` as a GitHub release, and
+writes the `iphonectl` cask in the private `sbekti/homebrew-tap`. For the cask, the repository needs the
+`HOMEBREW_PUBLISHER_CLIENT_ID` variable and the `HOMEBREW_PUBLISHER_PRIVATE_KEY` secret of the GitHub App
+that publishes to the tap. If the run fails, fix the cause and run it again: it replaces the release's files.
 
 The main pieces live in `src/`:
 
