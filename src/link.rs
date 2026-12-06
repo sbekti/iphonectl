@@ -16,11 +16,17 @@ use crate::{
     device::{self, Device, Info},
     hid::Hid,
     live::Held,
+    location::{self, Coordinate, Instruments},
+    marks::Mark,
     phone::Invalid,
+    refs::Refs,
     screen::{self, Format, Orientation, Point, Region, Size},
     tunnel::Tunnel,
     video::{VideoStream, Watch},
 };
+
+/// The phone's accessibility daemon, which serves `remoteAXService`.
+const AX_DAEMON: &str = "/AccessibilityAudit.framework/Support/axauditd";
 
 pub struct Link {
     device: Device,
@@ -31,6 +37,9 @@ pub struct Link {
     springboard: Option<SpringBoardServicesClient>,
     app_service: Option<AppService>,
     ax: Option<ax::Session>,
+    /// The numbers given to elements read in the current accessibility session.
+    refs: Refs,
+    instruments: Option<Instruments>,
     video: Option<VideoStream>,
     /// The installed apps, read once and again whenever a lookup misses, in case something was installed.
     apps: Option<Vec<App>>,
@@ -80,6 +89,8 @@ impl Link {
             springboard: None,
             app_service: None,
             ax: None,
+            refs: Refs::default(),
+            instruments: None,
             video: None,
             apps: None,
             held: Held::default(),
@@ -94,19 +105,44 @@ impl Link {
         opened(&mut self.app_service, self.tunnel.connect()).await
     }
 
-    pub async fn screen(&mut self) -> Result<ax::Screen> {
-        if self.ax.as_ref().is_some_and(|session| !session.is_alive()) {
-            self.ax = None;
+    /// The accessibility session, opening a new one if there's none or it closed.
+    async fn ax(&mut self) -> Result<&mut ax::Session> {
+        if self.ax.as_ref().is_none_or(|session| !session.is_alive()) {
+            // Element IDs belong to the session that read them.
+            self.refs = Refs::default();
+            let session = match ax::Session::open(&mut self.tunnel).await {
+                Err(e) if e.is::<ax::Unresponsive>() => {
+                    tracing::warn!(
+                        "the iPhone's accessibility daemon stopped answering; restarting it"
+                    );
+                    // iOS starts the daemon again when the next connection asks for it.
+                    self.app_service()
+                        .await?
+                        .end(|executable| executable.ends_with(AX_DAEMON))
+                        .await?;
+                    ax::Session::open(&mut self.tunnel).await?
+                }
+                session => session?,
+            };
+            self.ax = Some(session);
         }
-        let session = opened(&mut self.ax, ax::Session::open(&mut self.tunnel)).await?;
-        let mut screen = match session.screen().await {
+        Ok(self.ax.as_mut().expect("opened just above"))
+    }
+
+    /// A failed read in a session that's still open usually means the screen was busy. A fresh session is
+    /// all it needs; the tunnel may be fine.
+    fn read_failed(&mut self, e: anyhow::Error) -> anyhow::Error {
+        self.ax = None;
+        ReadFailed(format!("{e:#}")).into()
+    }
+
+    /// The elements on screen, in reading order, numbered.
+    pub async fn screen(&mut self) -> Result<ax::Screen> {
+        let mut screen = match self.ax().await?.screen().await {
             Ok(screen) => screen,
-            Err(e) => {
-                // A fresh accessibility session is all a failed read needs; the tunnel may be fine.
-                self.ax = None;
-                return Err(ReadFailed(format!("{e:#}")).into());
-            }
+            Err(e) => return Err(self.read_failed(e)),
         };
+        self.refs.number(&mut screen);
         if screen.has_unplaced() {
             // Without the process list, no web page can be told apart, so none of their positions are kept.
             let web_pages = match self.web_page_processes().await {
@@ -164,17 +200,37 @@ impl Link {
         }
     }
 
-    /// Does to an element what VoiceOver would. Returns false if the phone refused.
-    pub async fn perform(&mut self, element: ax::ElementId, action: ax::Action) -> Result<bool> {
-        let session = opened(&mut self.ax, ax::Session::open(&mut self.tunnel)).await?;
-        session.perform(element, action).await
+    /// The name of the app in front, or an empty one when SpringBoard is.
+    pub async fn front_name(&mut self) -> Result<String> {
+        match self.ax().await?.front_name().await {
+            Ok(name) => Ok(name),
+            Err(e) => Err(self.read_failed(e)),
+        }
     }
 
-    pub async fn screenshot(&mut self, region: Option<Region>, format: Format) -> Result<Vec<u8>> {
+    /// Does to an element what VoiceOver would. Returns false if the phone refused.
+    pub async fn perform(&mut self, element: ax::ElementId, action: ax::Action) -> Result<bool> {
+        self.ax().await?.perform(element, action).await
+    }
+
+    /// A screenshot in points, with `marked`'s numbered elements outlined on it if given.
+    pub async fn screenshot(
+        &mut self,
+        region: Option<Region>,
+        format: Format,
+        marked: Option<&ax::Screen>,
+    ) -> Result<Vec<u8>> {
         let client = opened(&mut self.screenshots, self.tunnel.connect()).await?;
         // The phone only takes "png" here: idevice's name for JPEG is one iOS 27 refuses.
         let png = client.take_screenshot(None, ImageFormat::Png).await?;
-        screen::to_points(&png, self.info.scale, region, format)
+        let marks = marked.map(marks).unwrap_or_default();
+        screen::to_points(&png, self.info.scale, region, format, &marks)
+    }
+
+    /// Makes the phone report `at` as its location, or with `None`, its real location again.
+    pub async fn set_location(&mut self, at: Option<Coordinate>) -> Result<()> {
+        let instruments = opened(&mut self.instruments, self.tunnel.connect()).await?;
+        location::simulate(instruments, at).await
     }
 
     pub async fn orientation(&mut self) -> Result<Orientation> {
@@ -255,6 +311,16 @@ impl View {
         }
         Ok(self.orientation.to_upright(p, self.upright))
     }
+}
+
+/// The numbered elements a screenshot outlines: those `list_elements` lists on lines of their own.
+fn marks(screen: &ax::Screen) -> Vec<Mark> {
+    screen
+        .elements
+        .iter()
+        .filter(|e| e.depth > 0 && e.kind != "Key")
+        .filter_map(|e| Some(Mark { number: e.number?, frame: e.frame? }))
+        .collect()
 }
 
 async fn opened<T>(slot: &mut Option<T>, open: impl Future<Output = Result<T>>) -> Result<&mut T> {

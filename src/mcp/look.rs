@@ -98,7 +98,8 @@ impl Tools {
                 vec![ContentBlock::text(format!("{heading}\n{}", element_lines(&screen)))]
             }
             Then::Screenshot => {
-                let image = self.phone.run(|p| Box::pin(p.screenshot(None, Format::Jpeg))).await?;
+                let image =
+                    self.phone.run(|p| Box::pin(p.screenshot(None, Format::Jpeg, false))).await?;
                 vec![
                     ContentBlock::text(heading),
                     ContentBlock::image(BASE64.encode(image), Format::Jpeg.mime_type()),
@@ -113,8 +114,11 @@ impl Tools {
 pub fn element_lines(screen: &Screen) -> String {
     let listed = || screen.elements.iter().filter(|e| e.is_interesting());
     let keys: Vec<&str> = listed().filter(|e| e.kind == "Key").map(|e| e.label.as_str()).collect();
-    let mut lines: Vec<String> =
-        listed().filter(|e| e.kind != "Key").map(Element::describe).collect();
+    let line = |e: &Element| match e.number {
+        Some(n) => format!("[{n}] {}", e.describe()),
+        None => e.describe(),
+    };
+    let mut lines: Vec<String> = listed().filter(|e| e.kind != "Key").map(line).collect();
     if !keys.is_empty() {
         lines.push(format!(
             "(The keyboard is showing. Keys: {}. Type with type_text, or press a key with tap_element and \

@@ -162,12 +162,28 @@ impl AppService {
 
     /// Ends every process of `app`. Returns how many there were.
     pub async fn kill(&mut self, app: &App) -> Result<usize> {
+        let pids = self.end(|executable| owns(app, executable)).await?;
+        if pids.is_empty() {
+            return Ok(0);
+        }
+        // Wait until they're really gone. Launching an app whose process is still exiting fails.
+        for _ in 0..20 {
+            if !self.processes().await?.iter().any(|p| pids.contains(&p.pid)) {
+                return Ok(pids.len());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        bail!("{} didn't quit within 2 seconds", app.name)
+    }
+
+    /// Sends SIGKILL to every process whose executable is `chosen`. Returns their process IDs.
+    pub async fn end(&mut self, chosen: impl Fn(&str) -> bool) -> Result<Vec<u64>> {
         const SIGKILL: i64 = 9;
         let pids: Vec<u64> = self
             .processes()
             .await?
             .into_iter()
-            .filter(|p| owns(app, &p.executable))
+            .filter(|p| chosen(&p.executable))
             .map(|p| p.pid)
             .collect();
         for &pid in &pids {
@@ -180,19 +196,12 @@ impl AppService {
                 .0
                 .invoke_with_plist("com.apple.coredevice.feature.sendsignaltoprocess", request)
                 .await;
-            // A process can exit on its own after it was listed. The check below finds any that remain.
+            // A process can exit on its own after it was listed.
             if let Err(e) = sent {
                 tracing::debug!("couldn't signal process {pid}: {e}");
             }
         }
-        // Wait until they're really gone. Launching an app whose process is still exiting fails.
-        for _ in 0..20 {
-            if !self.processes().await?.iter().any(|p| pids.contains(&p.pid)) {
-                return Ok(pids.len());
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        bail!("{} didn't quit within 2 seconds", app.name)
+        Ok(pids)
     }
 }
 

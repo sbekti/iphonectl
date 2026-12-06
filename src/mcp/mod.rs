@@ -4,12 +4,14 @@
 //! message, not as protocol errors, so the agent can see what went wrong and decide what to do next.
 
 mod args;
+mod batch;
 mod look;
 
 use look::element_lines;
 
 use std::time::Duration;
 
+use anyhow::anyhow;
 use args::*;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use rmcp::{
@@ -21,6 +23,7 @@ use rmcp::{
 
 use crate::{
     apps::App,
+    location::Coordinate,
     phone::{Front, Readback, Sender, Tapped, Until, Waited, pages},
     screen::Point,
     worker::Worker,
@@ -63,14 +66,15 @@ impl Tools {
 
     #[tool(
         description = "A screenshot of the iPhone, one pixel per point, as JPEG unless png is asked for. \
-                          A region shows just part of the screen, for a closer look at small things."
+                          A region shows just part of the screen, for a closer look at small things. Marked \
+                          outlines the elements and labels them with their numbers."
     )]
     async fn screenshot(
         &self,
         Parameters(args): Parameters<ScreenshotArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let ScreenshotArgs { format, region } = args;
-        Ok(match self.phone.run(move |p| Box::pin(p.screenshot(region, format))).await {
+        let ScreenshotArgs { format, region, marked } = args;
+        Ok(match self.phone.run(move |p| Box::pin(p.screenshot(region, format, marked))).await {
             Ok(image) => CallToolResult::success(vec![ContentBlock::image(
                 BASE64.encode(image),
                 format.mime_type(),
@@ -237,8 +241,9 @@ impl Tools {
     }
 
     #[tool(
-        description = "The buttons, text and other elements on screen, in reading order, each with the \
-                          point to tap it. Cheaper than a screenshot when you need to find something."
+        description = "The buttons, text and other elements on screen, in reading order, each with its \
+                          number and the point to tap it. Cheaper than a screenshot when you need to find \
+                          something."
     )]
     async fn list_elements(&self) -> Result<CallToolResult, ErrorData> {
         let result = self.phone.run(|p| Box::pin(p.elements())).await;
@@ -246,18 +251,35 @@ impl Tools {
     }
 
     #[tool(
-        description = "Tap the element that shows some text, such as a button's label. Can scroll to \
-                          find it."
+        description = "Tap the element that shows some text, such as a button's label, or the element \
+                          with a number from list_elements. Can scroll to find it by text."
     )]
     async fn tap_element(
         &self,
         Parameters(args): Parameters<FindArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let FindArgs { text, kind, scroll, look } = args;
+        let FindArgs { text, number, kind, scroll, look } = args;
+        enum Target {
+            Text(String),
+            Number(u32),
+        }
+        let target = match (text, number) {
+            (Some(text), None) => Target::Text(text),
+            (None, Some(n)) if kind.is_none() && !scroll => Target::Number(n),
+            (None, Some(_)) => {
+                return Ok(failure(anyhow!(
+                    "kind and scroll only work with text: a ref names one element already on screen"
+                )));
+            }
+            _ => return Ok(failure(anyhow!("give either text or ref"))),
+        };
         Ok(self
             .act(look, move |p| {
                 Box::pin(async move {
-                    let Tapped { element, others, scrolls } = p.tap_element(&text, kind.as_deref(), scroll).await?;
+                    let Tapped { element, others, scrolls } = match target {
+                        Target::Text(text) => p.tap_element(&text, kind.as_deref(), scroll).await?,
+                        Target::Number(n) => p.tap_number(n).await?,
+                    };
                     let mut message = format!("Tapped {element}");
                     if scrolls > 0 {
                         message += &format!(", after {}", pages(scrolls));
@@ -360,24 +382,30 @@ impl Tools {
         &self,
         Parameters(args): Parameters<WaitArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let timeout = Duration::from_millis(args.timeout_ms);
-        let result = self
+        Ok(text(self.wait(args).await.map(|(reply, _)| reply)))
+    }
+
+    /// Waits as `wait_for_text` does. Returns its reply, and whether the text came or went before the time
+    /// ran out.
+    async fn wait(&self, args: WaitArgs) -> anyhow::Result<(String, bool)> {
+        let ms = args.timeout_ms;
+        let timeout = Duration::from_millis(ms);
+        let until = args.until;
+        let waited = self
             .phone
             .run(move |p| {
-                Box::pin(async move { p.wait_for_text(&args.text, args.until, timeout).await })
+                Box::pin(async move { p.wait_for_text(&args.text, until, timeout).await })
             })
-            .await;
-        Ok(text(result.map(|waited| match waited {
-            Waited::Appeared(element) => format!("Found {element}."),
-            Waited::Disappeared => "It's gone.".to_owned(),
-            Waited::NeverSeen => {
-                format!("It wasn't on screen at any point in {} ms.", args.timeout_ms)
+            .await?;
+        Ok(match waited {
+            Waited::Appeared(element) => (format!("Found {element}."), true),
+            Waited::Disappeared => ("It's gone.".to_owned(), true),
+            Waited::NeverSeen => (format!("It wasn't on screen at any point in {ms} ms."), true),
+            Waited::TimedOut if until == Until::Appears => {
+                (format!("Didn't appear within {ms} ms."), false)
             }
-            Waited::TimedOut if args.until == Until::Appears => {
-                format!("Didn't appear within {} ms.", args.timeout_ms)
-            }
-            Waited::TimedOut => format!("Still there after {} ms.", args.timeout_ms),
-        })))
+            Waited::TimedOut => (format!("Still there after {ms} ms."), false),
+        })
     }
 
     #[tool(description = "The apps installed on the iPhone, with their bundle IDs.")]
@@ -431,6 +459,43 @@ impl Tools {
                 )
             })
             .await)
+    }
+
+    #[tool(
+        description = "Make the iPhone report a location of your choosing to apps, in place of its real one, \
+                          until clear_location."
+    )]
+    async fn set_location(
+        &self,
+        Parameters(args): Parameters<LocationArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let LocationArgs { latitude, longitude } = args;
+        let at = Coordinate { latitude, longitude };
+        let result = self.phone.run(move |p| Box::pin(p.set_location(Some(at)))).await;
+        Ok(text(result.map(|()| {
+            format!(
+                "The iPhone now reports its location as {latitude}, {longitude}, until clear_location. It \
+                 keeps it even if iphonectl stops."
+            )
+        })))
+    }
+
+    #[tool(description = "Let the iPhone report its real location again, after set_location.")]
+    async fn clear_location(&self) -> Result<CallToolResult, ErrorData> {
+        let result = self.phone.run(|p| Box::pin(p.set_location(None))).await;
+        Ok(text(result.map(|()| "The iPhone reports its real location again.".to_owned())))
+    }
+
+    #[tool(
+        description = "Run several actions in a row in one call, stopping at the first that fails. Each \
+                          step is an action tool's name holding its arguments. Add then to the last step to \
+                          see the screen at the end."
+    )]
+    async fn batch(
+        &self,
+        Parameters(args): Parameters<BatchArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self.run_steps(args.steps).await)
     }
 }
 

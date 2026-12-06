@@ -16,5 +16,5 @@ mod translator;
 
 pub use element::{Element, ElementId};
 pub use layout::Screen;
-pub use session::Session;
+pub use session::{Session, Unresponsive};
 pub use translator::Action;

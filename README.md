@@ -8,8 +8,8 @@ phone that you can use like iPhone Mirroring. Nothing is installed on the phone,
 Apple ID or a developer account: it talks to the developer services iOS already has, the same ones Xcode uses.
 
 - **Agent tools over MCP:** screenshots, the list of elements on screen, taps, swipes, typing, buttons,
-  scrolling, apps and links. Elements can be pressed, scrolled and adjusted the way VoiceOver does it, which
-  doesn't depend on timing or exact positions.
+  scrolling, apps, links and a simulated location, alone or several in one call. Elements can be pressed,
+  scrolled and adjusted the way VoiceOver does it, which doesn't depend on timing or exact positions.
 - **A live viewer in the browser:** the phone's screen as video, with touch, pinch, keyboard and buttons
   passed through as they happen.
 - **USB or Wi-Fi,** and plain HTTP on your own machine or HTTPS on your network.
@@ -166,8 +166,10 @@ These habits make an agent fast and reliable, and are worth putting in its instr
   reply, instead of making a separate call.
 - **Go straight there.** `launch_app` and `open_url` beat hunting through the Home Screen.
   `open_system_view` opens Control Center, Spotlight and the others.
-- **Tap by name.** `tap_element` with the text a button shows is more robust than coordinates. Use `tap` when
-  there's no text.
+- **Tap by name or number.** `tap_element` with the text a button shows, or with `ref` and the number
+  `list_elements` gives it, is more robust than coordinates. Use `tap` when there's no element to name.
+- **Act in one go.** When the next few steps are clear, such as tapping a field, typing and submitting, put
+  them in one `batch` and add `then` to the last step.
 - **Scroll with `scroll`.** It moves a page at a time and says when there's no more. To reach something further
   down a list, use `tap_element` with `scroll: true`. Keep `swipe` for gestures, such as dragging or flicking
   through photos.
@@ -273,12 +275,12 @@ A few things to know:
 | Tool | What it does |
 | --- | --- |
 | `status` | The phone's name, model, iOS version, screen size in points, and the app in front |
-| `screenshot` | The screen, one pixel per point, as JPEG; `format: "png"` for an exact image, and `region` (`x`, `y`, `width`, `height` in points) for just part of it |
-| `list_elements` | The buttons, text and other elements on screen, in reading order, with the point to tap each. Text that spans lines is joined onto one line, and the on-screen keyboard's keys are named together |
+| `screenshot` | The screen, one pixel per point, as JPEG; `format: "png"` for an exact image, `region` (`x`, `y`, `width`, `height` in points) for just part of it, and `marked: true` to outline the listed elements with their numbers |
+| `list_elements` | The buttons, text and other elements on screen, in reading order, each with its number and the point to tap it. Text that spans lines is joined onto one line, and the on-screen keyboard's keys are named together |
 | `tap` | Tap at `x`, `y`; `count` taps that many times in quick succession, 2 for a double tap |
 | `long_press` | Touch and hold at `x`, `y` for `duration_ms` (default 1000) |
 | `swipe` | Drag from `from_x`, `from_y` to `to_x`, `to_y` over `duration_ms` (default 300); `hold_ms` holds still first, to pick up an app icon or a list row |
-| `tap_element` | Press the element showing `text`, through accessibility as VoiceOver does; an exact label wins over one that only contains it. `kind` narrows it, such as `"Button"`, and `scroll: true` scrolls down to find it |
+| `tap_element` | Press the element showing `text`, or numbered `ref` in a listing, through accessibility as VoiceOver does; an exact label wins over one that only contains it. `kind` narrows the text search, such as `"Button"`, and `scroll: true` scrolls down to find it |
 | `scroll` | Scroll a page `down`, `up`, `left` or `right`, in the middle of the screen or `within` the area showing some text; says when it can't go further |
 | `adjust` | Move the slider, stepper or picker showing `text` `up` or `down` by `steps` (default 1), and say what it shows after |
 | `go_back` | Go back, or close what's on top such as a sheet, as VoiceOver's two-finger scrub does |
@@ -291,6 +293,9 @@ A few things to know:
 | `launch_app` | Open `app` (its name or bundle ID), or bring it to the front |
 | `kill_app` | Quit `app` |
 | `open_url` | Open `url` in the app that handles it; web addresses open in Safari |
+| `set_location` | Make the phone report `latitude`, `longitude` as its location, until `clear_location`. The phone keeps it even if the server stops |
+| `clear_location` | Let the phone report its real location again |
+| `batch` | Run up to 20 action tools in order, given as `steps` such as `[{"tap_element": {"text": "Search"}}, {"type_text": {"text": "coffee\n"}}]`, stopping at the first that fails |
 
 Coordinates are in points from the top-left corner of the screen as it's turned, the same as the pixels in a
 screenshot. In landscape the screenshot is wide, and taps follow it.
@@ -298,6 +303,9 @@ screenshot. In landscape the screenshot is wide, and taps follow it.
 Every tool that acts on the phone takes an optional `then`, either `"elements"` or `"screenshot"`. After the
 action, the server waits for the screen to stop changing, for up to about 3 seconds, and returns it in the
 same reply. The reply says if the screen was still changing.
+
+An element keeps its number for as long as it stays on screen, so a number from an earlier listing still
+works. Once the element is gone, its number matches nothing; numbers aren't given to other elements.
 
 ## Commands
 
@@ -337,6 +345,7 @@ interface. Inside the tunnel it uses:
 - the accessibility service (`remoteAXService`) to read the elements on screen, and to press, scroll and
   adjust them as VoiceOver does
 - the display service, for the live video in the viewer
+- the instruments service (`dtservicehub`), to set the location the phone reports
 - `cryptexd`, to mount the developer disk image that holds the HID services
 
 Outside the tunnel, lockdown's installation proxy lists the apps, and SpringBoard says which way the screen is
@@ -357,8 +366,9 @@ signature when it mounts the image.
 - Some views ignore `go_back`, such as X's photo viewer. Tap the app's own Back or Close button instead.
 - Only one program can hold the phone's tunnel at a time. Running Xcode's device tools, or another copy of
   iphonectl, disconnects the server. It reconnects on the next request.
-- When the connection drops, because the cable was pulled or the phone restarted, the request in flight fails
-  and isn't retried, since repeating a tap could do something twice. The next request reconnects.
+- When the connection drops, because the cable was pulled or the phone restarted, an action in flight fails
+  and isn't retried, since repeating a tap could do something twice. A look at the screen, such as
+  `list_elements` or `screenshot`, is tried once more on a new connection.
 - Apps that can show over the lock screen, like Clock, may be reopened by iOS right after `kill_app` while the
   phone is locked.
 - Mounting the developer disk image usually takes seconds. If it was unmounted while the phone stayed on, the
@@ -383,7 +393,9 @@ The main pieces live in `src/`:
 | `device.rs`, `tunnel.rs`, `ddi.rs` | Finding and pairing the phone, the CoreDevice tunnel, and the developer disk image |
 | `link.rs`, `phone/` | One connection to the phone and the requests made over it |
 | `hid.rs`, `keyboard.rs`, `live.rs` | Touches, keys and buttons, including live input from the viewer |
-| `ax/` | The accessibility service: its message format, and reading and acting on elements |
+| `ax/`, `refs.rs` | The accessibility service: its message format, reading and acting on elements, and their numbers |
+| `screen.rs`, `marks.rs` | Screen geometry, and screenshots with elements outlined |
+| `location.rs` | Setting the location the phone reports |
 | `mcp/`, `http.rs` | The MCP tools and the HTTP server |
 | `viewer/`, `video/` | The browser viewer and the screen video |
 

@@ -11,6 +11,8 @@ use anyhow::{Context, Result};
 use image::{ImageFormat, codecs::jpeg::JpegEncoder, imageops::FilterType};
 use serde::Deserialize;
 
+use crate::marks::{self, Mark};
+
 /// A position on screen, in points.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Point {
@@ -106,22 +108,23 @@ pub struct Region {
     pub height: f64,
 }
 
-/// Scales a screenshot from pixels to points, crops it to `region` if one is given, and encodes it as
-/// `format`. The part of a region that's off screen is left out.
+/// Scales a screenshot from pixels to points, outlines `marks` on it, crops it to `region` if one is given,
+/// and encodes it as `format`. The part of a region that's off screen is left out.
 pub fn to_points(
     shot: &[u8],
     scale: f64,
     region: Option<Region>,
     format: Format,
+    marks: &[Mark],
 ) -> Result<Vec<u8>> {
     let image = image::load_from_memory(shot)
         .context("the phone sent a screenshot that couldn't be read")?;
     let size = Size::from_pixels(image.width(), image.height(), scale);
-    let mut image = image.resize_exact(
-        size.width.round() as u32,
-        size.height.round() as u32,
-        FilterType::Triangle,
-    );
+    // The screen has no transparency to keep.
+    let mut image = image
+        .resize_exact(size.width.round() as u32, size.height.round() as u32, FilterType::Triangle)
+        .to_rgb8();
+    marks::draw(&mut image, marks);
     if let Some(r) = region {
         let (screen_width, screen_height) = (f64::from(image.width()), f64::from(image.height()));
         let (left, top) = (r.x.max(0.0), r.y.max(0.0));
@@ -135,14 +138,13 @@ pub fn to_points(
         }
         let (x, y) = (left.round() as u32, top.round() as u32);
         let (width, height) = ((right - left).round() as u32, (bottom - top).round() as u32);
-        image = image.crop_imm(x, y, width, height);
+        image = image::imageops::crop_imm(&image, x, y, width, height).to_image();
     }
     let mut out = Cursor::new(Vec::new());
     match format {
-        // JPEG has no transparency, and the screen has none to keep.
-        Format::Jpeg => image
-            .to_rgb8()
-            .write_with_encoder(JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY)),
+        Format::Jpeg => {
+            image.write_with_encoder(JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY))
+        }
         Format::Png => image.write_to(&mut out, ImageFormat::Png),
     }
     .context("couldn't encode the screenshot")?;
@@ -196,7 +198,7 @@ mod tests {
         image::RgbImage::new(60, 30)
             .write_to(&mut png, ImageFormat::Png)
             .expect("encoding a blank image");
-        let out = to_points(png.get_ref(), 3.0, None, Format::Png).expect("scaling");
+        let out = to_points(png.get_ref(), 3.0, None, Format::Png, &[]).expect("scaling");
         let scaled = image::load_from_memory(&out).expect("decoding the result");
         assert_eq!((scaled.width(), scaled.height()), (20, 10));
     }
@@ -209,7 +211,7 @@ mod tests {
             .expect("encoding a blank image");
         let crop = |x, y, width, height| {
             let region = Region { x, y, width, height };
-            to_points(png.get_ref(), 3.0, Some(region), Format::Jpeg)
+            to_points(png.get_ref(), 3.0, Some(region), Format::Jpeg, &[])
                 .map(|out| image::load_from_memory(&out).expect("decoding the result"))
                 .map(|image| (image.width(), image.height()))
         };

@@ -54,6 +54,12 @@ const BATCH: usize = 64;
 const MAX_ELEMENTS: usize = 400;
 const WALK_TIME: Duration = Duration::from_secs(4);
 
+/// The service accepted the connection but never finished its handshake. Its daemon can get stuck this way,
+/// and stays stuck until it's restarted.
+#[derive(Debug, thiserror::Error)]
+#[error("the accessibility service didn't finish its handshake in time")]
+pub struct Unresponsive;
+
 pub struct Session {
     writer: Arc<Mutex<WriteHalf<Box<dyn ReadWrite>>>>,
     responses: mpsc::UnboundedReceiver<Response>,
@@ -114,7 +120,7 @@ impl Session {
         };
         tokio::time::timeout(ANSWER_TIMEOUT * 5, handshake)
             .await
-            .context("the accessibility service didn't finish its handshake in time")?
+            .map_err(|_| Unresponsive)?
             .context("the accessibility handshake failed")?;
         send(
             &mut writer,
@@ -151,6 +157,18 @@ impl Session {
     pub async fn screen(&mut self) -> Result<Screen> {
         let app = self.frontmost_app().await?;
         self.walk(app).await
+    }
+
+    /// The name of the app in front, which labels its root element. SpringBoard's root has no label.
+    pub async fn front_name(&mut self) -> Result<String> {
+        let app = self.frontmost_app().await?;
+        let mut answers =
+            self.ask(&[Request::Attributes(app)], Instant::now() + ANSWER_TIMEOUT).await?;
+        let answer = answers
+            .pop()
+            .filter(|a| a.error == 0)
+            .context("the accessibility service didn't describe the app in front")?;
+        Ok(Element::from_attributes(&answer.result, 0).0.label)
     }
 
     async fn frontmost_app(&mut self) -> Result<ElementId> {

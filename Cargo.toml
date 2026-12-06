@@ -36,6 +36,8 @@ idevice = { version = "0.1.68", default-features = false, features = [
     "tss",
     "springboardservices",
     "installation_proxy",
+    "dvt",
+    "location_simulation",
 ] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 percent-encoding = "2.3.2"

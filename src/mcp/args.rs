@@ -34,6 +34,10 @@ pub struct ScreenshotArgs {
     pub format: Format,
     /// Only this part of the screen, in points. Its top-left corner is the image's (0, 0).
     pub region: Option<Region>,
+    /// Outline each element list_elements lists and label it with its number, to match what you see to an
+    /// element you can tap by number. Takes about as long again as a plain screenshot.
+    #[serde(default)]
+    pub marked: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -120,7 +124,11 @@ pub struct AppArgs {
 #[derive(Deserialize, JsonSchema)]
 pub struct FindArgs {
     /// Text the element shows. An exact label is preferred over one that only contains the text.
-    pub text: String,
+    pub text: Option<String>,
+    /// Instead of text: the element's number, which list_elements shows in brackets, such as 12 for
+    /// `[12] Button "Done"`. An element keeps its number while it stays on screen.
+    #[serde(rename = "ref")]
+    pub number: Option<u32>,
     /// Only elements of this kind, as list_elements shows them, such as "Button", "Cell" or "TextField".
     pub kind: Option<String>,
     /// If it isn't on screen, scroll down to look for it, until it shows or the content can't move further.
@@ -186,6 +194,41 @@ pub struct UrlArgs {
     pub url: String,
     #[serde(flatten)]
     pub look: Look,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct LocationArgs {
+    /// Degrees north of the equator, from -90 to 90.
+    pub latitude: f64,
+    /// Degrees east of Greenwich, from -180 to 180.
+    pub longitude: f64,
+}
+
+/// One action in a batch: an action tool's name, holding that tool's arguments.
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Step {
+    Tap(TapArgs),
+    LongPress(LongPressArgs),
+    Swipe(SwipeArgs),
+    TapElement(FindArgs),
+    Scroll(ScrollArgs),
+    Adjust(AdjustArgs),
+    GoBack(GoBackArgs),
+    TypeText(TextArgs),
+    PressKey(KeyArgs),
+    PressButton(ButtonArgs),
+    OpenSystemView(ViewArgs),
+    WaitForText(WaitArgs),
+    LaunchApp(AppArgs),
+    OpenUrl(UrlArgs),
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct BatchArgs {
+    /// The actions, in order, such as [{"tap_element": {"text": "Search"}}, {"type_text": {"text":
+    /// "coffee\n"}}].
+    pub steps: Vec<Step>,
 }
 
 pub fn one() -> u32 {

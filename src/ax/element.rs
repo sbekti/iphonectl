@@ -121,6 +121,8 @@ pub struct Element {
     pub remote_host: bool,
     /// How to refer to it in a later request, such as a press. Set once it's placed in the tree.
     pub id: Option<ElementId>,
+    /// The short number an agent knows it by. See [`crate::refs`].
+    pub number: Option<u32>,
 }
 
 impl Element {
@@ -154,6 +156,7 @@ impl Element {
             visible: flag(attr::VISIBLE, true),
             remote_host: traits & traits::REMOTE_HOST != 0,
             id: None,
+            number: None,
             pid: 0,
         };
         let children = get(attr::NAVIGATION_ORDER)

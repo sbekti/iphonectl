@@ -9,7 +9,7 @@ use serde::Deserialize;
 use super::{Invalid, Phone};
 use crate::{
     ax::{Action, Element, Screen},
-    link::Link,
+    link::{Link, View},
     screen::{Point, Size},
 };
 
@@ -25,6 +25,13 @@ const MAX_SCROLLS: usize = 15;
 /// After scrolling, `tap_element` waits for a target it has to touch to come to rest, but no
 /// longer than this. A tap on a list that's still gliding only stops it, as it would for a finger.
 const REST_LIMIT: Duration = Duration::from_secs(2);
+
+/// How long `tap_element` keeps looking for its text on the screen as it is, before scrolling or giving up.
+/// The screen may still be changing from whatever came just before, such as a page sliding in.
+const APPEAR_LIMIT: Duration = Duration::from_millis(1500);
+
+/// How long `type_text` looks for a field showing what it typed before calling it unconfirmed.
+const READBACK_LIMIT: Duration = Duration::from_secs(1);
 
 /// Kinds of element that act when pressed through accessibility.
 const PRESSABLE: &[&str] = &["Button", "Cell", "Link", "Icon", "Switch", "Tab", "MenuItem"];
@@ -85,9 +92,7 @@ pub struct Tapped {
 
 impl Phone {
     pub async fn elements(&mut self) -> Result<Screen> {
-        let link = self.link().await?;
-        let result = link.screen().await;
-        self.settle(result)
+        self.read(async |link| link.screen().await).await
     }
 
     /// Taps the element whose label or value is `text`, or failing that, the first that contains it. `kind`
@@ -102,35 +107,64 @@ impl Phone {
     ) -> Result<Tapped> {
         self.hands_free(super::Sender::Agent)?;
         check_text(text)?;
-        let link = self.link().await?;
-        let result = find_and_tap(link, text, kind, scroll).await;
-        self.settle(result)
+        self.act(async |link| find_and_tap(link, text, kind, scroll).await).await
     }
 
-    /// The name of the app in front, which labels the root of the elements on screen. SpringBoard's root has
-    /// no label, and it's in front for the Home Screen, the Lock Screen and other system views alike.
-    /// `None` if the screen couldn't be read.
+    /// Taps the element numbered `number` in a listing, if it's still on screen.
+    pub async fn tap_number(&mut self, number: u32) -> Result<Tapped> {
+        self.hands_free(super::Sender::Agent)?;
+        self.act(async |link| {
+            let screen = link.screen().await?;
+            let view = link.view().await?;
+            let gone = || {
+                Invalid(format!(
+                    "element {number} isn't on screen any more. Use list_elements to see what is."
+                ))
+            };
+            let element =
+                screen.elements.iter().find(|e| e.number == Some(number)).ok_or_else(gone)?;
+            let Some(at) = element.tap_point().filter(|&p| view.screen().contains(p)) else {
+                return Err(Invalid(format!(
+                    "element {number} has no position on screen. Take a screenshot to find it."
+                ))
+                .into());
+            };
+            press_or_tap(link, element, at, &view, false).await?;
+            Ok(Tapped { element: element.describe(), others: 0, scrolls: 0 })
+        })
+        .await
+    }
+
+    /// The app in front. SpringBoard is in front for the Home Screen, the Lock Screen and other system views
+    /// alike. `None` if the screen couldn't be read.
     pub async fn front(&mut self) -> Option<Front> {
-        let screen = self.elements().await.ok()?;
-        let root = screen.elements.first().filter(|e| e.depth == 0)?;
-        Some(if root.label.is_empty() { Front::System } else { Front::App(root.label.clone()) })
+        let name = self.read(async |link| link.front_name().await).await.ok()?;
+        Some(if name.is_empty() { Front::System } else { Front::App(name) })
     }
 
     /// Finds the text field holding `typed`, to confirm typing landed where it was meant to. A password field
-    /// is never read back.
+    /// is never read back. A field can take a moment to show the last keys typed, so it's looked for again
+    /// until [`READBACK_LIMIT`].
     pub async fn read_back(&mut self, typed: &str) -> Readback {
         let typed = typed.trim_end_matches('\n');
-        let Ok(screen) = self.elements().await else { return Readback::Unconfirmed };
-        // Typing goes in at the cursor, usually the end, so a field that merely contains the text, like a
-        // username that starts with a password's letters, doesn't count.
-        let visible = || screen.elements.iter().filter(|e| e.is_interesting());
-        let field = visible().find(|e| {
-            matches!(e.kind, "TextField" | "SearchField" | "TextView") && e.value.ends_with(typed)
-        });
-        match field {
-            Some(e) => Readback::Shows(e.value.clone()),
-            None if visible().any(|e| e.kind == "SecureTextField") => Readback::PasswordField,
-            None => Readback::Unconfirmed,
+        let deadline = tokio::time::Instant::now() + READBACK_LIMIT;
+        loop {
+            let Ok(screen) = self.elements().await else { return Readback::Unconfirmed };
+            // Typing goes in at the cursor, usually the end, so a field that merely contains the text, like a
+            // username that starts with a password's letters, doesn't count.
+            let visible = || screen.elements.iter().filter(|e| e.is_interesting());
+            let field = visible().find(|e| {
+                matches!(e.kind, "TextField" | "SearchField" | "TextView")
+                    && e.value.ends_with(typed)
+            });
+            match field {
+                Some(e) => return Readback::Shows(e.value.clone()),
+                None if visible().any(|e| e.kind == "SecureTextField") => {
+                    return Readback::PasswordField;
+                }
+                None if tokio::time::Instant::now() >= deadline => return Readback::Unconfirmed,
+                None => tokio::time::sleep(CHANGE_POLL).await,
+            }
         }
     }
 
@@ -149,15 +183,12 @@ impl Phone {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut seen = false;
         loop {
-            let link = self.link().await?;
-            let found = link.screen().await.map(|screen| {
-                screen
-                    .elements
-                    .iter()
-                    .find(|e| e.is_interesting() && e.mentions(text))
-                    .map(Element::describe)
-            });
-            let found = self.settle(found)?;
+            let screen = self.elements().await?;
+            let found = screen
+                .elements
+                .iter()
+                .find(|e| e.is_interesting() && e.mentions(text))
+                .map(Element::describe);
             seen |= found.is_some();
             match (found, until) {
                 (Some(element), Until::Appears) => return Ok(Waited::Appeared(element)),
@@ -177,6 +208,7 @@ async fn find_and_tap(
     scroll: bool,
 ) -> Result<Tapped> {
     let nothing = kind.map_or("nothing".to_owned(), |kind| format!("no {kind}"));
+    let appear_deadline = tokio::time::Instant::now() + APPEAR_LIMIT;
     let mut scrolls = 0;
     let mut stuck = false;
     // The screen a scroll settled on, so the next round needn't read it again.
@@ -197,23 +229,12 @@ async fn find_and_tap(
         let clear = |p: Point| scrolls == 0 || clear_of_bars(p, view.screen());
         let target = targets.iter().find(|(_, p)| clear(*p)).or(targets.first().filter(|_| at_end));
         if let Some(&(element, at)) = target {
-            // Pressing through accessibility needs no position or timing, so a list that's still gliding, or a
-            // bar over the element, doesn't matter. Only controls are pressed: a label inside a row accepts a
-            // press and does nothing, while a touch on it reaches the row.
-            let press = element.id.filter(|_| PRESSABLE.contains(&element.kind));
-            let pressed = match press {
-                // A press the phone didn't answer may still have happened, so it isn't followed by a touch.
-                Some(id) => link.perform(id, Action::Press).await.context(
-                    "the phone didn't confirm the press, so it may or may not have happened. Look at the \
-                     screen before trying again",
-                )?,
-                None => false,
-            };
-            if !pressed {
-                let at = if scrolls > 0 { at_rest(link, element, at).await? } else { at };
-                link.hid().await?.tap(view.upright(at)?, 1).await?;
-            }
+            press_or_tap(link, element, at, &view, scrolls > 0).await?;
             return Ok(Tapped { element: element.describe(), others: matches.len() - 1, scrolls });
+        }
+        if targets.is_empty() && scrolls == 0 && tokio::time::Instant::now() < appear_deadline {
+            tokio::time::sleep(CHANGE_POLL).await;
+            continue;
         }
         if at_end {
             // The search only scrolls down, so what it missed may be further up.
@@ -251,6 +272,34 @@ async fn find_and_tap(
             scrolls += 1;
         }
     }
+}
+
+/// Presses `element` through accessibility if it's a control, or else taps it at `at`, once it has come to
+/// rest if it may be `moving`.
+async fn press_or_tap(
+    link: &mut Link,
+    element: &Element,
+    at: Point,
+    view: &View,
+    moving: bool,
+) -> Result<()> {
+    // Pressing through accessibility needs no position or timing, so a list that's still gliding, or a bar
+    // over the element, doesn't matter. Only controls are pressed: a label inside a row accepts a press and
+    // does nothing, while a touch on it reaches the row.
+    let press = element.id.filter(|_| PRESSABLE.contains(&element.kind));
+    let pressed = match press {
+        // A press the phone didn't answer may still have happened, so it isn't followed by a touch.
+        Some(id) => link.perform(id, Action::Press).await.context(
+            "the phone didn't confirm the press, so it may or may not have happened. Look at the screen \
+             before trying again",
+        )?,
+        None => false,
+    };
+    if !pressed {
+        let at = if moving { at_rest(link, element, at).await? } else { at };
+        link.hid().await?.tap(view.upright(at)?, 1).await?;
+    }
+    Ok(())
 }
 
 /// Watches the screen after an action until `view` of it differs from `before`, then until two reads agree, so

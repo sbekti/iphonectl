@@ -36,6 +36,11 @@ impl Screen {
         self.elements.iter().filter(|e| e.is_interesting()).map(Element::describe).collect()
     }
 
+    #[cfg(test)]
+    pub fn from_elements(elements: Vec<Element>) -> Self {
+        Self { elements, unplaced: Vec::new(), complete: true }
+    }
+
     pub fn lay_out(root: ElementId, attributes: &HashMap<ElementId, Obj>, complete: bool) -> Self {
         let (elements, unplaced) = in_reading_order(root, attributes);
         Self { elements, unplaced, complete }

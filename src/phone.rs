@@ -3,13 +3,13 @@
 //! Opening the tunnel takes about a second, so it's kept open between requests. It's opened when the first
 //! request needs it. When a request fails, the connection is thrown away and the next request opens a new
 //! one. That covers unplugging, phone restarts and anything else that kills the tunnel. Bad input is the
-//! exception: it's reported as [`Invalid`] and leaves the connection alone. Nothing is retried
-//! automatically: repeating a tap that may already have landed could do something twice, so the caller
-//! decides.
+//! exception: it's reported as [`Invalid`] and leaves the connection alone. Looks at the screen are tried
+//! once more when they fail, but actions never are: repeating a tap that may already have landed could do
+//! something twice, so the caller decides.
 
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 
 mod actions;
 mod elements;
@@ -25,6 +25,7 @@ use crate::{
     hid::Button,
     keyboard::{self, Key},
     link::{Link, ReadFailed},
+    location::Coordinate,
     screen::{Format, Orientation, Point, Region},
     shortcuts::{self, Action, SystemView},
     video::Watch,
@@ -45,6 +46,14 @@ const HOME_SETTLE: Duration = Duration::from_millis(1000);
 
 /// How long an app takes to zoom open. Touches during the animation are lost.
 const LAUNCH_SETTLE: Duration = Duration::from_millis(800);
+
+/// The longest a look at the phone may take once connected. Reading the elements stops itself after a few
+/// seconds; anything longer means the phone has stopped answering.
+const READ_LIMIT: Duration = Duration::from_secs(20);
+
+/// The longest an action may take once connected. The slowest, such as a long `wait_for_text` or a
+/// `tap_element` that scrolls through a long list, take about a minute.
+const ACTION_LIMIT: Duration = Duration::from_secs(90);
 
 /// A request refused because its input was wrong: an off-screen point, an unknown app. The connection is fine,
 /// so it's kept.
@@ -75,11 +84,19 @@ impl Phone {
         ))
     }
 
-    /// A screenshot scaled so one pixel is one point, of the whole screen or just `region`.
-    pub async fn screenshot(&mut self, region: Option<Region>, format: Format) -> Result<Vec<u8>> {
-        let link = self.link().await?;
-        let result = link.screenshot(region, format).await;
-        self.settle(result)
+    /// A screenshot scaled so one pixel is one point, of the whole screen or just `region`. With `marked`,
+    /// each element listed on screen is outlined and labeled with its number.
+    pub async fn screenshot(
+        &mut self,
+        region: Option<Region>,
+        format: Format,
+        marked: bool,
+    ) -> Result<Vec<u8>> {
+        self.read(async |link| {
+            let screen = if marked { Some(link.screen().await?) } else { None };
+            link.screenshot(region, format, screen.as_ref()).await
+        })
+        .await
     }
 
     /// Taps `count` times in quick succession: twice for a double tap.
@@ -88,25 +105,21 @@ impl Phone {
         if !(1..=MAX_TAPS).contains(&count) {
             return Err(Invalid(format!("tap from 1 to {MAX_TAPS} times")).into());
         }
-        let link = self.link().await?;
-        let result = async {
+        self.act(async |link| {
             let at = link.view().await?.upright(at)?;
             link.hid().await?.tap(at, count).await
-        };
-        let result = result.await;
-        self.settle(result)
+        })
+        .await
     }
 
     pub async fn long_press(&mut self, at: Point, hold: Duration) -> Result<()> {
         self.hands_free(Sender::Agent)?;
-        let link = self.link().await?;
-        let result = async {
-            check_duration(hold)?;
+        check_duration(hold)?;
+        self.act(async |link| {
             let at = link.view().await?.upright(at)?;
             link.hid().await?.long_press(at, hold).await
-        };
-        let result = result.await;
-        self.settle(result)
+        })
+        .await
     }
 
     /// Drags from `from` to `to` over `duration`, after first holding still at `from` for `hold`. Holding
@@ -119,22 +132,19 @@ impl Phone {
         duration: Duration,
     ) -> Result<()> {
         self.hands_free(Sender::Agent)?;
-        let link = self.link().await?;
-        let result = async {
-            check_duration(hold + duration)?;
+        check_duration(hold + duration)?;
+        self.act(async |link| {
             let view = link.view().await?;
             let (from, to) = (view.upright(from)?, view.upright(to)?);
             link.hid().await?.swipe(from, to, hold, duration).await
-        };
-        let result = result.await;
-        self.settle(result)
+        })
+        .await
     }
 
     /// Opens the App Switcher, Control Center, Notification Center or Spotlight.
     pub async fn open(&mut self, system_view: SystemView, sender: Sender) -> Result<()> {
         self.hands_free(sender)?;
-        let link = self.link().await?;
-        let result = async {
+        self.act(async |link| {
             let view = link.view().await?;
             match shortcuts::action(system_view, view.screen()) {
                 Action::Drag(d) => {
@@ -152,16 +162,13 @@ impl Phone {
                     link.hid().await?.swipe(from, to, Duration::ZERO, d.duration).await
                 }
             }
-        };
-        let result = result.await;
-        self.settle(result)
+        })
+        .await
     }
 
     pub async fn press_button(&mut self, button: Button, sender: Sender) -> Result<()> {
         self.hands_free(sender)?;
-        let link = self.link().await?;
-        let result = async { link.hid().await?.press_button(button).await }.await;
-        self.settle(result)
+        self.act(async |link| link.hid().await?.press_button(button).await).await
     }
 
     /// Types `text` as if on a hardware keyboard, into whatever has focus. With `replace`, first selects
@@ -174,8 +181,7 @@ impl Phone {
         let strokes = keyboard::strokes(text).map_err(|c| {
             Invalid(format!("{c:?} can't be typed. Only the characters on a US keyboard can."))
         })?;
-        let link = self.link().await?;
-        let result = async {
+        self.act(async |link| {
             let hid = link.hid().await?;
             if replace {
                 hid.select_all().await?;
@@ -184,23 +190,18 @@ impl Phone {
                 }
             }
             hid.type_text(&strokes).await
-        };
-        let result = result.await;
-        self.settle(result)
+        })
+        .await
     }
 
     pub async fn press_key(&mut self, key: Key) -> Result<()> {
         self.hands_free(Sender::Agent)?;
-        let link = self.link().await?;
-        let result = async { link.hid().await?.press_key(key).await }.await;
-        self.settle(result)
+        self.act(async |link| link.hid().await?.press_key(key).await).await
     }
 
     /// Starts watching the screen as video.
     pub async fn watch(&mut self) -> Result<Watch> {
-        let link = self.link().await?;
-        let result = link.watch().await;
-        self.settle(result)
+        self.act(async |link| link.watch().await).await
     }
 
     pub async fn stop_video_if_unwatched(&mut self) {
@@ -216,43 +217,36 @@ impl Phone {
 
     /// Every app a person can open.
     pub async fn apps(&mut self) -> Result<Vec<App>> {
-        let link = self.link().await?;
-        let result = link.apps(true).await.map(<[App]>::to_vec);
-        self.settle(result)
+        self.read(async |link| link.apps(true).await.map(<[App]>::to_vec)).await
     }
 
     /// Brings an app to the front, starting it if needed. Returns its name.
     pub async fn launch(&mut self, name_or_id: &str) -> Result<String> {
         self.hands_free(Sender::Agent)?;
-        let link = self.link().await?;
-        let result = async {
+        self.act(async |link| {
             let app = link.app(name_or_id).await?;
             link.app_service().await?.launch(&app.bundle_id, None).await?;
             tokio::time::sleep(LAUNCH_SETTLE).await;
             Ok(app.name)
-        };
-        let result = result.await;
-        self.settle(result)
+        })
+        .await
     }
 
     /// Ends every process of an app. Returns its name and whether it was running.
     pub async fn kill(&mut self, name_or_id: &str) -> Result<(String, bool)> {
         self.hands_free(Sender::Agent)?;
-        let link = self.link().await?;
-        let result = async {
+        self.act(async |link| {
             let app = link.app(name_or_id).await?;
             let killed = link.app_service().await?.kill(&app).await?;
             Ok((app.name, killed > 0))
-        };
-        let result = result.await;
-        self.settle(result)
+        })
+        .await
     }
 
     /// Opens a link in the app that handles it. Returns that app's name.
     pub async fn open_url(&mut self, url: &str) -> Result<String> {
         self.hands_free(Sender::Agent)?;
-        let link = self.link().await?;
-        let result = async {
+        self.act(async |link| {
             let mut app = apps::for_url(link.apps(false).await?, url).cloned();
             if app.is_none() {
                 app = apps::for_url(link.apps(true).await?, url).cloned();
@@ -263,9 +257,16 @@ impl Phone {
             link.app_service().await?.launch(&app.bundle_id, Some(url)).await?;
             tokio::time::sleep(LAUNCH_SETTLE).await;
             Ok(app.name)
-        };
-        let result = result.await;
-        self.settle(result)
+        })
+        .await
+    }
+
+    /// Makes the phone report `at` as its location, or with `None`, its real location again.
+    pub async fn set_location(&mut self, at: Option<Coordinate>) -> Result<()> {
+        if let Some(at) = at {
+            at.check()?;
+        }
+        self.act(async |link| link.set_location(at).await).await
     }
 
     /// Drops the connection. The next request opens a new one.
@@ -281,6 +282,36 @@ impl Phone {
         Ok(self.link.as_mut().expect("opened just above"))
     }
 
+    /// Runs something that changes the phone, opening the connection first if needed. It isn't retried when
+    /// it fails, since it may already have happened.
+    async fn act<T>(&mut self, action: impl AsyncFnOnce(&mut Link) -> Result<T>) -> Result<T> {
+        let link = self.link().await?;
+        let result = within(ACTION_LIMIT, action(link)).await;
+        self.settle(result)
+    }
+
+    /// Runs something that only looks, opening the connection first if needed. A connection can die while
+    /// idle without anyone noticing, as when the phone leaves Wi-Fi or Xcode takes the tunnel, so a look that
+    /// fails is tried once more: on a fresh connection, or for a failed read of the elements, a fresh
+    /// accessibility session.
+    async fn read<T>(&mut self, read: impl AsyncFn(&mut Link) -> Result<T>) -> Result<T> {
+        let reused = self.link.is_some();
+        let link = self.link().await?;
+        let result = within(READ_LIMIT, read(link)).await;
+        match result {
+            Err(e) if e.is::<ReadFailed>() || (reused && !e.is::<Invalid>()) => {
+                tracing::debug!("looking again after: {e:#}");
+                if !e.is::<ReadFailed>() {
+                    self.link = None;
+                }
+                let link = self.link().await?;
+                let result = within(READ_LIMIT, read(link)).await;
+                self.settle(result)
+            }
+            result => self.settle(result),
+        }
+    }
+
     /// Passes a result through, dropping the connection if the request failed for any reason that may mean
     /// the connection is broken. Bad input doesn't, and neither does a failed read of the screen's elements.
     fn settle<T>(&mut self, result: Result<T>) -> Result<T> {
@@ -293,6 +324,13 @@ impl Phone {
         }
         result
     }
+}
+
+/// `work`'s result, or an error if it takes longer than `limit`.
+async fn within<T>(limit: Duration, work: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(limit, work).await.unwrap_or_else(|_| {
+        Err(anyhow!("the iPhone didn't answer within {} seconds", limit.as_secs()))
+    })
 }
 
 fn check_duration(d: Duration) -> Result<()> {
