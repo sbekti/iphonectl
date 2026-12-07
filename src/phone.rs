@@ -47,6 +47,10 @@ const HOME_SETTLE: Duration = Duration::from_millis(1000);
 /// How long an app takes to zoom open. Touches during the animation are lost.
 const LAUNCH_SETTLE: Duration = Duration::from_millis(800);
 
+/// How long the phone may take to report itself locked after the Lock button, and how often to ask.
+const LOCK_WAIT: Duration = Duration::from_secs(3);
+const LOCK_POLL: Duration = Duration::from_millis(250);
+
 /// The longest a look at the phone may take once connected. Reading the elements stops itself after a few
 /// seconds; anything longer means the phone has stopped answering.
 const READ_LIMIT: Duration = Duration::from_secs(20);
@@ -228,6 +232,27 @@ impl Phone {
     pub async fn stop_video_if_unwatched(&mut self) {
         if let Some(link) = self.link.as_mut() {
             link.stop_video_if_unwatched().await;
+        }
+    }
+
+    /// Whether the phone locks within [`LOCK_WAIT`], as after a press of the Lock button. A failure to ask
+    /// counts as no and doesn't drop the connection.
+    pub async fn locks_soon(&mut self) -> Result<bool> {
+        let link = self.link().await?;
+        let deadline = tokio::time::Instant::now() + LOCK_WAIT;
+        loop {
+            match link.needs_passcode().await {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::debug!("{e:#}");
+                    return Ok(false);
+                }
+            }
+            if tokio::time::Instant::now() + LOCK_POLL > deadline {
+                return Ok(false);
+            }
+            tokio::time::sleep(LOCK_POLL).await;
         }
     }
 

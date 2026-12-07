@@ -23,6 +23,7 @@ use rmcp::{
 
 use crate::{
     apps::App,
+    hid::Button,
     location::Coordinate,
     phone::{Front, Readback, Sender, Tapped, Until, Waited, pages},
     screen::Point,
@@ -144,7 +145,10 @@ impl Tools {
             .await)
     }
 
-    #[tool(description = "Press a hardware button: home, lock, volume_up or volume_down.")]
+    #[tool(
+        description = "Press a hardware button: home, lock, volume_up or volume_down. After lock, says \
+                       whether the iPhone locked."
+    )]
     async fn press_button(
         &self,
         Parameters(args): Parameters<ButtonArgs>,
@@ -154,7 +158,17 @@ impl Tools {
             .act(args.look, move |p| {
                 Box::pin(async move {
                     p.press_button(button, Sender::Agent).await?;
-                    Ok("Pressed.".to_owned())
+                    if button != Button::Lock {
+                        return Ok("Pressed.".to_owned());
+                    }
+                    // A press can be lost without an error, so say whether the phone locked.
+                    Ok(if p.locks_soon().await? {
+                        "Pressed. The iPhone is locked.".to_owned()
+                    } else {
+                        "Pressed, but the iPhone doesn't report being locked. It may have no passcode, or \
+                         wait a while before asking for it. Take a screenshot to check."
+                            .to_owned()
+                    })
                 })
             })
             .await)

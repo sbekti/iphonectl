@@ -165,6 +165,18 @@ impl Device {
         Ok(lockdown)
     }
 
+    /// Whether the phone needs its passcode to unlock, which it does while it's locked. A phone without a
+    /// passcode, or one set to ask for it only after a while, doesn't right after locking.
+    pub async fn needs_passcode(&self) -> Result<bool> {
+        let value = self
+            .lockdown()
+            .await?
+            .get_value(Some("PasswordProtected"), None)
+            .await
+            .context("couldn't ask the iPhone whether it's locked")?;
+        value.as_boolean().context("the iPhone's lock state wasn't a yes or no")
+    }
+
     pub async fn info(&self) -> Result<Info> {
         // Lockdown keeps the screen's pixel size and scale in this domain.
         const DISPLAY: Option<&str> = Some("com.apple.mobile.iTunes");

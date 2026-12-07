@@ -223,6 +223,10 @@ impl Link {
         }
     }
 
+    pub async fn needs_passcode(&self) -> Result<bool> {
+        self.device.needs_passcode().await
+    }
+
     /// The name of the app in front, or an empty one when SpringBoard is.
     pub async fn front_name(&mut self) -> Result<String> {
         match self.ax().await?.front_name().await {
