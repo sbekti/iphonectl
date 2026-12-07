@@ -13,6 +13,7 @@ use idevice::{
         TouchscreenContact, UniversalHidServiceClient,
     },
 };
+use tokio::time::Instant;
 
 use crate::{
     keyboard::{KEY_A, Key, LEFT_GUI, LEFT_SHIFT, Stroke},
@@ -74,15 +75,30 @@ const DOUBLE_PRESS_GAP: Duration = Duration::from_millis(120);
 /// The pause between keystrokes. Without one, text fields in some apps drop characters.
 const KEY_GAP: Duration = Duration::from_millis(15);
 
+/// The button and keyboard service doesn't confirm its handshake, and silently drops events that come within
+/// about 20 ms of connecting. Touches go to another service and aren't affected.
+const BUTTONS_SETTLE: Duration = Duration::from_millis(200);
+
 pub struct Hid {
     screen: Size,
     touch: UniversalHidServiceClient<Box<dyn ReadWrite>>,
     buttons: IndigoHidClient<Box<dyn ReadWrite>>,
+    /// When the button service can take its first event; cleared once that time has been waited for.
+    buttons_ready: Option<Instant>,
 }
 
 impl Hid {
     pub async fn open(tunnel: &mut Tunnel, screen: Size) -> Result<Self> {
-        Ok(Self { screen, touch: tunnel.connect().await?, buttons: tunnel.connect().await? })
+        let touch = tunnel.connect().await?;
+        let buttons = tunnel.connect().await?;
+        Ok(Self { screen, touch, buttons, buttons_ready: Some(Instant::now() + BUTTONS_SETTLE) })
+    }
+
+    async fn buttons(&mut self) -> &mut IndigoHidClient<Box<dyn ReadWrite>> {
+        if let Some(ready) = self.buttons_ready.take() {
+            tokio::time::sleep_until(ready).await;
+        }
+        &mut self.buttons
     }
 
     /// Taps `count` times in quick succession.
@@ -128,7 +144,7 @@ impl Hid {
     /// Moves a finger that's touching the screen from `start` to `end` over `duration`, without lifting it.
     async fn drag(&mut self, start: (u16, u16), end: (u16, u16), duration: Duration) -> Result<()> {
         let steps = (duration.as_secs_f64() / MOVE_INTERVAL.as_secs_f64()).round().max(1.0) as u32;
-        let began = tokio::time::Instant::now();
+        let began = Instant::now();
         for step in 0..=steps {
             let t = f64::from(step) / f64::from(steps);
             // Each sample waits for its moment on the clock, so the time spent sending doesn't stretch
@@ -161,7 +177,8 @@ impl Hid {
 
     pub async fn button(&mut self, button: Button, down: bool) -> Result<()> {
         let state = if down { ButtonState::Down } else { ButtonState::Up };
-        self.buttons
+        self.buttons()
+            .await
             .send_button(CONSUMER_PAGE, button.consumer_usage(), state)
             .await
             .context("the phone didn't accept the button press")
@@ -205,7 +222,8 @@ impl Hid {
     }
 
     async fn send_key(&mut self, usage: u64, state: ButtonState) -> Result<()> {
-        self.buttons
+        self.buttons()
+            .await
             .send_keyboard(usage, state)
             .await
             .context("the phone didn't accept the key press")
