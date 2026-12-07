@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::{
     hid::{Button, Contact},
-    link::{Link, View},
+    link::{HOME_QUIET, Link, View},
     phone::Invalid,
     screen::Point,
 };
@@ -103,7 +103,13 @@ pub async fn button(link: &mut Link, viewer: u64, button: Button, down: bool) ->
     if link.held.buttons.contains(&button) == down {
         return Ok(());
     }
+    if button == Button::Home && down {
+        link.close_ax();
+    }
     let result = link.hid().await?.button(button, down).await;
+    if button == Button::Home && !down {
+        link.quiet_ax(HOME_QUIET);
+    }
     if down {
         link.held.buttons.push(button);
     } else {

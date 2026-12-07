@@ -1,7 +1,7 @@
 //! Everything that lives as long as one tunnel to the phone: the tunnel itself and the services opened
 //! through it. Each service is opened the first time it's needed and kept until the tunnel goes.
 
-use std::{collections::HashSet, future::Future};
+use std::{collections::HashSet, future::Future, time::Duration};
 
 use anyhow::{Result, bail};
 use idevice::{
@@ -9,6 +9,7 @@ use idevice::{
     core_device::{ImageFormat, ScreenCaptureServiceClient},
     springboardservices::{InterfaceOrientation, SpringBoardServicesClient},
 };
+use tokio::time::Instant;
 
 use crate::{
     apps::{self, App, AppService},
@@ -28,6 +29,12 @@ use crate::{
 /// The phone's accessibility daemon, which serves `remoteAXService`.
 const AX_DAEMON: &str = "/AccessibilityAudit.framework/Support/axauditd";
 
+/// An accessibility session that's open while an app leaves the screen, or that opens before the app has
+/// finished leaving, can hang the accessibility daemon. These are how long it takes the app to leave after
+/// the Home press or the launch returns.
+pub const HOME_QUIET: Duration = Duration::from_millis(600);
+pub const LAUNCH_QUIET: Duration = Duration::from_millis(860);
+
 pub struct Link {
     device: Device,
     pub info: Info,
@@ -37,6 +44,8 @@ pub struct Link {
     springboard: Option<SpringBoardServicesClient>,
     app_service: Option<AppService>,
     ax: Option<ax::Session>,
+    /// No accessibility session opens before this, while an app is leaving the screen.
+    ax_quiet_until: Option<Instant>,
     /// The numbers given to elements read in the current accessibility session.
     refs: Refs,
     instruments: Option<Instruments>,
@@ -89,6 +98,7 @@ impl Link {
             springboard: None,
             app_service: None,
             ax: None,
+            ax_quiet_until: None,
             refs: Refs::default(),
             instruments: None,
             video: None,
@@ -108,6 +118,9 @@ impl Link {
     /// The accessibility session, opening a new one if there's none or it closed.
     async fn ax(&mut self) -> Result<&mut ax::Session> {
         if self.ax.as_ref().is_none_or(|session| !session.is_alive()) {
+            if let Some(quiet_until) = self.ax_quiet_until.take() {
+                tokio::time::sleep_until(quiet_until).await;
+            }
             // Element IDs belong to the session that read them.
             self.refs = Refs::default();
             let session = match ax::Session::open(&mut self.tunnel).await {
@@ -127,6 +140,16 @@ impl Link {
             self.ax = Some(session);
         }
         Ok(self.ax.as_mut().expect("opened just above"))
+    }
+
+    /// Closes the accessibility session before an app leaves the screen. See [`HOME_QUIET`].
+    pub fn close_ax(&mut self) {
+        self.ax = None;
+    }
+
+    /// Keeps a new accessibility session from opening for `quiet`, while an app finishes leaving.
+    pub fn quiet_ax(&mut self, quiet: Duration) {
+        self.ax_quiet_until = Some(Instant::now() + quiet);
     }
 
     /// A failed read in a session that's still open usually means the screen was busy. A fresh session is

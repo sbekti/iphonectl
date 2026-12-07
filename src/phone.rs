@@ -24,7 +24,7 @@ use crate::{
     device::Info,
     hid::Button,
     keyboard::{self, Key},
-    link::{Link, ReadFailed},
+    link::{HOME_QUIET, LAUNCH_QUIET, Link, ReadFailed},
     location::Coordinate,
     screen::{Format, Orientation, Point, Region},
     shortcuts::{self, Action, SystemView},
@@ -146,12 +146,18 @@ impl Phone {
         self.hands_free(sender)?;
         self.act(async |link| {
             let view = link.view().await?;
-            match shortcuts::action(system_view, view.screen()) {
+            let action = shortcuts::action(system_view, view.screen());
+            let leaves_app =
+                system_view == SystemView::AppSwitcher || action == Action::SpotlightFromHomeScreen;
+            if leaves_app {
+                link.close_ax();
+            }
+            match action {
                 Action::Drag(d) => {
                     let (from, to) = (view.upright(d.from)?, view.upright(d.to)?);
-                    link.hid().await?.swipe(from, to, Duration::ZERO, d.duration).await
+                    link.hid().await?.swipe(from, to, Duration::ZERO, d.duration).await?;
                 }
-                Action::DoublePressHome => link.hid().await?.double_press(Button::Home).await,
+                Action::DoublePressHome => link.hid().await?.double_press(Button::Home).await?,
                 Action::SpotlightFromHomeScreen => {
                     link.hid().await?.press_button(Button::Home).await?;
                     tokio::time::sleep(HOME_SETTLE).await;
@@ -159,16 +165,31 @@ impl Phone {
                     let view = link.view().await?;
                     let d = shortcuts::spotlight_drag(view.screen());
                     let (from, to) = (view.upright(d.from)?, view.upright(d.to)?);
-                    link.hid().await?.swipe(from, to, Duration::ZERO, d.duration).await
+                    link.hid().await?.swipe(from, to, Duration::ZERO, d.duration).await?;
                 }
             }
+            if leaves_app {
+                link.quiet_ax(HOME_QUIET);
+            }
+            Ok(())
         })
         .await
     }
 
     pub async fn press_button(&mut self, button: Button, sender: Sender) -> Result<()> {
         self.hands_free(sender)?;
-        self.act(async |link| link.hid().await?.press_button(button).await).await
+        let leaves_app = button == Button::Home;
+        self.act(async |link| {
+            if leaves_app {
+                link.close_ax();
+            }
+            link.hid().await?.press_button(button).await?;
+            if leaves_app {
+                link.quiet_ax(HOME_QUIET);
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Types `text` as if on a hardware keyboard, into whatever has focus. With `replace`, first selects
@@ -225,7 +246,9 @@ impl Phone {
         self.hands_free(Sender::Agent)?;
         self.act(async |link| {
             let app = link.app(name_or_id).await?;
+            link.close_ax();
             link.app_service().await?.launch(&app.bundle_id, None).await?;
+            link.quiet_ax(LAUNCH_QUIET);
             tokio::time::sleep(LAUNCH_SETTLE).await;
             Ok(app.name)
         })
@@ -254,7 +277,9 @@ impl Phone {
             let Some(app) = app else {
                 return Err(Invalid(format!("no app on the iPhone opens {url}")).into());
             };
+            link.close_ax();
             link.app_service().await?.launch(&app.bundle_id, Some(url)).await?;
+            link.quiet_ax(LAUNCH_QUIET);
             tokio::time::sleep(LAUNCH_SETTLE).await;
             Ok(app.name)
         })
