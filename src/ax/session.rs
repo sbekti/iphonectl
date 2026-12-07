@@ -245,8 +245,9 @@ impl Session {
             let request = archive::scalar(Value::Data(body));
             let message = dtx::invocation(self.next_id, "processDataFromHost:", &[request], false);
             self.next_id = self.next_id.wrapping_add(1);
-            // One write per message. Joining a whole batch into one large write stalls the tunnel's TCP stack,
-            // and the phone never sees the requests.
+            // One write per message. A whole batch in one write used to stall the tunnel, because it went out
+            // in packets larger than the phone reads at once (see `tunnel::MAX_PACKET`). The tunnel now caps
+            // its packets; separate writes stay until a device test shows a single write is safe.
             send(&mut *writer, &message).await?;
         }
         drop(writer);
