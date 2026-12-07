@@ -6,6 +6,7 @@
 //! Every viewer response carries headers that keep it out of frames, caches and other sites' reach, and the
 //! page loads nothing but its own script and styles.
 
+mod keyframes;
 mod sessions;
 mod socket;
 

@@ -34,7 +34,9 @@ use tokio::{
     time::{Instant, MissedTickBehavior},
 };
 
-use super::{Viewer, refused_from_elsewhere, same_origin, session_id, signed_in};
+use super::{
+    Viewer, keyframes::KeyframeAsks, refused_from_elsewhere, same_origin, session_id, signed_in,
+};
 use crate::{
     hid::Button,
     live::Finger,
@@ -43,9 +45,6 @@ use crate::{
     video::{Watch, hevc, stream::Frame},
     worker::Worker,
 };
-
-/// How often to ask the phone again for a keyframe that hasn't come.
-const KEYFRAME_RETRY: Duration = Duration::from_millis(500);
 
 /// How often an open viewer checks that its session is still valid.
 const SESSION_CHECK: Duration = Duration::from_secs(5);
@@ -204,9 +203,7 @@ async fn forward(
     // A decoder can only start, or restart after a gap, at a keyframe. The phone doesn't answer every request
     // for one, so while waiting the request is repeated.
     let mut need_keyframe = true;
-    let mut keyframe_retry = tokio::time::interval(KEYFRAME_RETRY);
-    // Ticks missed while no keyframe was needed mustn't all fire at once when one is.
-    keyframe_retry.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut asks = KeyframeAsks::new();
     loop {
         tokio::select! {
             frame = frames.recv() => match frame {
@@ -227,8 +224,10 @@ async fn forward(
                 }
                 Err(RecvError::Lagged(_)) => {
                     need_keyframe = true;
-                    let _ = keyframes.send(());
-                    keyframe_retry.reset();
+                    asks.lagged(Instant::now());
+                    if asks.ask(Instant::now()) {
+                        let _ = keyframes.send(());
+                    }
                 }
                 Err(RecvError::Closed) => anyhow::bail!("the video stream ended"),
             },
@@ -236,18 +235,19 @@ async fn forward(
                 Some(note) => send_json(socket, note).await?,
                 None => anyhow::bail!("the viewer's control task stopped"),
             },
-            _ = keyframe_retry.tick(), if need_keyframe => {
-                let _ = keyframes.send(());
+            _ = tokio::time::sleep_until(asks.next_at(Instant::now())), if need_keyframe => {
+                if asks.ask(Instant::now()) {
+                    let _ = keyframes.send(());
+                }
             },
             _ = session_check.tick() => if !signed_in() {
                 anyhow::bail!("the session ended");
             },
             message = socket.recv() => match message {
                 Some(Ok(Message::Text(text))) => match serde_json::from_str::<Input>(&text) {
-                    // The page skips frames until its keyframe arrives, so frames keep flowing meanwhile.
-                    Ok(Input::Keyframe) => {
-                        let _ = keyframes.send(());
-                    }
+                    // The page's decoder failed. It skips frames until a keyframe arrives, so there's no use sending
+                    // it any others meanwhile.
+                    Ok(Input::Keyframe) => need_keyframe = true,
                     Ok(input) => {
                         heard.send_replace(Instant::now());
                         let _ = inputs.send(input);
