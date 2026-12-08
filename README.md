@@ -64,7 +64,8 @@ You need a Mac and an iPhone on iOS 27 or later, connected with a data cable.
    ```
 
    It runs in the foreground and logs to the terminal; Ctrl-C stops it. To keep it running after you log out
-   of an SSH session, start it in `tmux` or `screen`. Add `--log-level debug` for more detail.
+   of an SSH session, start it in `tmux` or `screen`, or have it start when you log in. [Examples](#examples)
+   shows both. Add `--log-level debug` for more detail.
 
 4. Watch the phone: run `iphonectl view` and open the link it prints. See [Watching the screen](#watching-the-screen).
 
@@ -193,6 +194,96 @@ Requests that work well:
 - "Open Clock, switch to the stopwatch and start it."
 - "Open https://example.com in Safari and tell me the page's heading."
 - "In Settings, find the iOS version and tell me what it is."
+
+## Examples
+
+### The phone on a Mac, the agent on your laptop
+
+The phone stays plugged into the Mac and the agent runs on your laptop. The server listens only on the Mac's
+loopback address, and the laptop reaches it through SSH.
+
+On the Mac, start the server in `tmux` so it keeps running after you disconnect:
+
+```sh
+tmux new -s iphonectl
+iphonectl serve --wifi
+```
+
+Press Ctrl-B and then D to leave it running. `tmux attach -t iphonectl` brings it back, and Ctrl-C stops it.
+`--wifi` is optional. It lets you unplug the phone later, as [Without the cable](#without-the-cable) explains.
+
+On the laptop, forward the port and put the token in an environment variable:
+
+```sh
+ssh -f -N -o ExitOnForwardFailure=yes -L 8765:127.0.0.1:8765 you@your-mac
+export IPHONECTL_TOKEN="$(ssh you@your-mac '~/.local/bin/iphonectl token')"
+```
+
+`-f -N` runs the forward in the background without a remote shell. With `ExitOnForwardFailure`, `ssh` gives up
+instead of running without the forward when port 8765 is already taken on the laptop. The forward lasts until
+you kill that `ssh` process, for example with `pkill -f 'L 8765:127.0.0.1:8765'`.
+
+Then register the server with your agent. For Claude Code:
+
+```sh
+claude mcp add --transport http iphone http://127.0.0.1:8765/mcp \
+  --header "Authorization: Bearer $IPHONECTL_TOKEN"
+```
+
+[Checking the connection](#checking-the-connection) tests the whole path. To watch the phone from the laptop's
+browser, ask the Mac for a viewer link. It points at `127.0.0.1:8765`, which the forward already carries:
+
+```sh
+ssh you@your-mac '~/.local/bin/iphonectl view'
+```
+
+### Starting the server when you log in
+
+A LaunchAgent starts the server when you log in to the Mac, and starts it again if it stops. Run this on the
+Mac, in a shell where `iphonectl` works. It writes a LaunchAgent for the `iphonectl` on your `PATH` and loads
+it:
+
+```sh
+cat > ~/Library/LaunchAgents/local.iphonectl.plist <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.iphonectl</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$(command -v iphonectl)</string>
+    <string>serve</string>
+    <string>--wifi</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardErrorPath</key>
+  <string>$HOME/Library/Logs/iphonectl.log</string>
+</dict>
+</plist>
+EOF
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.iphonectl.plist
+```
+
+The server logs to `~/Library/Logs/iphonectl.log`. It runs only while you're logged in to the Mac. After you
+update iphonectl, restart it with:
+
+```sh
+launchctl kickstart -k gui/$(id -u)/local.iphonectl
+```
+
+To remove it, unload it and delete the file:
+
+```sh
+launchctl bootout gui/$(id -u)/local.iphonectl
+rm ~/Library/LaunchAgents/local.iphonectl.plist
+```
+
+Reach it from your laptop with the SSH forward from the previous example.
 
 ## Watching the screen
 
