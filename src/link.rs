@@ -247,11 +247,25 @@ impl Link {
         format: Format,
         marked: Option<&ax::Screen>,
     ) -> Result<Vec<u8>> {
-        let client = opened(&mut self.screenshots, self.tunnel.connect()).await?;
-        // The phone only takes "png" here: idevice's name for JPEG is one iOS 27 refuses.
-        let png = client.take_screenshot(None, ImageFormat::Png).await?;
+        let reused = self.screenshots.is_some();
+        let png = match self.png().await {
+            // Now and then the phone closes the screenshot connection on its own. A fresh one is all that
+            // needs, and the rest of the connection, such as the elements' numbers, stays as it is.
+            Err(e) if reused => {
+                tracing::debug!("taking the screenshot again on a fresh connection after: {e:#}");
+                self.screenshots = None;
+                self.png().await?
+            }
+            png => png?,
+        };
         let marks = marked.map(marks).unwrap_or_default();
         screen::to_points(&png, self.info.scale, region, format, &marks)
+    }
+
+    async fn png(&mut self) -> Result<Vec<u8>> {
+        let client = opened(&mut self.screenshots, self.tunnel.connect()).await?;
+        // The phone only takes "png" here: idevice's name for JPEG is one iOS 27 refuses.
+        Ok(client.take_screenshot(None, ImageFormat::Png).await?)
     }
 
     /// Makes the phone report `at` as its location, or with `None`, its real location again.
