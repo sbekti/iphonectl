@@ -31,7 +31,8 @@ pub struct Tunnel {
 
 impl Tunnel {
     pub async fn open(device: &Device) -> Result<Self> {
-        tokio::time::timeout(OPEN_TIMEOUT, Self::open_inner(device))
+        // Boxed because the future holds the tunnel adapter, with its 64 KiB read buffer.
+        tokio::time::timeout(OPEN_TIMEOUT, Box::pin(Self::open_inner(device)))
             .await
             .context("the iPhone took too long to open the tunnel")?
     }

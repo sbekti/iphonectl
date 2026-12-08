@@ -1,0 +1,4 @@
+# idevice's service calls are futures of about 17 KiB each, so ordinary requests nest to 70 KiB or so. A
+# future beyond 80 KiB carries something unusual, such as the tunnel adapter's 64 KiB buffer, and should
+# be boxed so unoptimized builds don't copy it into every caller's stack frame.
+future-size-threshold = 81920
