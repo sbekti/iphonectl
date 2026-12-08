@@ -326,7 +326,9 @@ impl Phone {
 
     async fn link(&mut self) -> Result<&mut Link> {
         if self.link.is_none() {
-            let link = Link::open(self.udid.as_deref(), self.wifi).await?;
+            // The open future carries the tunnel adapter's 64 KiB buffer. Boxing it keeps unoptimized builds
+            // from copying it into every caller's stack frame.
+            let link = Box::pin(Link::open(self.udid.as_deref(), self.wifi)).await?;
             self.link = Some(link);
         }
         Ok(self.link.as_mut().expect("opened just above"))

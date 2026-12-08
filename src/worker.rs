@@ -25,6 +25,10 @@ const QUEUE: usize = 16;
 /// limit is only a backstop for a phone that has stopped answering altogether.
 const TIMEOUT: Duration = Duration::from_secs(300);
 
+/// idevice's futures are deep and large, and unoptimized builds give each poll a big stack frame. The
+/// default 2 MiB for a spawned thread isn't enough, so this matches the main thread's 8 MiB.
+const STACK: usize = 8 * 1024 * 1024;
+
 type Job = Box<dyn for<'a> FnOnce(&'a mut Phone) -> Pin<Box<dyn Future<Output = ()> + 'a>> + Send>;
 
 /// A cheap, cloneable way to send requests to the phone's thread.
@@ -42,6 +46,7 @@ impl Worker {
             .context("couldn't start the phone's runtime")?;
         std::thread::Builder::new()
             .name("phone".into())
+            .stack_size(STACK)
             .spawn(move || {
                 runtime.block_on(async {
                     while let Some(job) = queue.recv().await {
